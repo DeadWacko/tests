@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
+import time
+from collections import deque
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
@@ -36,6 +38,8 @@ class Map2DWidget(QtWidgets.QWidget):
       * "not measured" overlay
       * hovered cell highlight
       * scan route + current head position
+      * CNC position marker + fading trail (через set_current_position)
+      * ROI прямоугольник + сигнал roiChanged
       * crosshair
       * max marker + halo + label
       * stats & status bar
@@ -47,11 +51,16 @@ class Map2DWidget(QtWidgets.QWidget):
 
     pointHovered = QtCore.pyqtSignal(float, float, float)
     pointClicked = QtCore.pyqtSignal(float, float, float)
-    statsUpdated = QtCore.pyqtSignal(float, float, float, int, int)  # peak, avg, std, measured, total
-    roiChanged = QtCore.pyqtSignal(float, float, float, float)  # x_min, y_min, x_max, y_max
-    def __init__(self,
-                 parent: Optional[QtWidgets.QWidget] = None,
-                 config: Optional[Map2DConfig] = None):
+    statsUpdated = QtCore.pyqtSignal(float, float, float, int, int)
+    # <--- важный сигнал для MainWindow
+    roiChanged = QtCore.pyqtSignal(float, float, float, float)
+    # x_min, y_min, x_max, y_max
+
+    def __init__(
+        self,
+        parent: Optional[QtWidgets.QWidget] = None,
+        config: Optional[Map2DConfig] = None,
+    ):
         super().__init__(parent)
         self.config = config or Map2DConfig()
 
@@ -62,16 +71,6 @@ class Map2DWidget(QtWidgets.QWidget):
         self._visited: Optional[np.ndarray] = None
         self._hover_mask: Optional[np.ndarray] = None
 
-        # маршрут
-        self._route_points_xy: List[Tuple[float, float]] = []
-        self._route_past_item: Optional[pg.PlotDataItem] = None
-        self._route_future_item: Optional[pg.PlotDataItem] = None
-        self._show_route: bool = True
-
-        # ROI
-        self._roi: Optional[pg.ROI] = None
-        self._roi_enabled: bool = False
-
         # graphics
         self._graphics: pg.GraphicsLayoutWidget
         self._plot: pg.PlotItem
@@ -81,17 +80,57 @@ class Map2DWidget(QtWidgets.QWidget):
         self._hover_item: pg.ImageItem
         self._lut_item: pg.HistogramLUTItem
         self._iso_items: List[pg.IsocurveItem] = []
+
+
         self._route_item: Optional[pg.PlotDataItem] = None
+        self._route_progress_item: Optional[pg.PlotDataItem] = None
+        self._route_points: List[Tuple[float, float]] = []
+
+
+
+
+
+        # маркер текущей позиции (CNC / головка)
         self._current_pos_item: Optional[pg.ScatterPlotItem] = None
+
+        # маркер максимума
         self._max_marker: Optional[pg.ScatterPlotItem] = None
         self._max_halo: Optional[pg.ScatterPlotItem] = None
         self._max_text: Optional[pg.TextItem] = None
+
+        # crosshair
         self._crosshair_h: Optional[pg.InfiniteLine] = None
         self._crosshair_v: Optional[pg.InfiniteLine] = None
+
         self._status_label: QtWidgets.QLabel
+
+        # ---- CNC animation / trail state ----
+        self._cnc_pos_current: Optional[Tuple[float, float]] = None
+        self._cnc_pos_target: Optional[Tuple[float, float]] = None
+
+        # хвост траектории: deque[(x, y, t)]
+        self._cnc_path = deque()
+        self._cnc_path_max_age_s: float = 20.0
+
+        self._cnc_anim_timer = QtCore.QTimer(self)
+        self._cnc_anim_timer.setInterval(30)  # ~33 FPS
+        self._cnc_anim_timer.timeout.connect(self._on_cnc_anim_step)
+
+        self._cnc_path_item: Optional[pg.ScatterPlotItem] = None
+
+        # ---- ROI ----
+        self._roi: Optional[pg.ROI] = None
 
         self._init_ui()
         self._connect_signals()
+
+
+        # отложенное обновление тяжёлой картинки, чтобы не лагало
+        self._update_timer = QtCore.QTimer(self)
+        self._update_timer.setSingleShot(True)
+        self._update_timer.timeout.connect(self._update_image)
+        self._pending_update = False
+
 
     # --------------------------------------------------------
     # UI
@@ -173,6 +212,27 @@ class Map2DWidget(QtWidgets.QWidget):
         self._plot.addItem(self._crosshair_h)
         self._plot.addItem(self._crosshair_v)
 
+        # хвост траектории CNC
+        self._cnc_path_item = pg.ScatterPlotItem(
+            size=4,
+            pen=None,
+        )
+        self._cnc_path_item.setZValue(5)
+        self._plot.addItem(self._cnc_path_item)
+
+        # ROI (пока без привязки к сетке, просто прямоугольник)
+        self._roi = pg.RectROI(
+            [0, 0], [10, 10],
+            pen=pg.mkPen(0, 255, 0, 180, width=1),
+            movable=True,
+            resizable=True,
+        )
+        self._roi.setZValue(4)
+        self._roi.sigRegionChanged.connect(self._on_roi_region_changed)
+        self._plot.addItem(self._roi)
+        # если хочешь скрывать по умолчанию — раскомментируй:
+        # self._roi.setVisible(False)
+
         # status bar
         self._status_label = QtWidgets.QLabel(
             "x: -, y: -, value: - | Max: - | Avg: - | Std: -"
@@ -244,6 +304,30 @@ class Map2DWidget(QtWidgets.QWidget):
         self._update_visited_overlay()
         self._update_hover_overlay(None, None)
 
+        # сброс траектории CNC
+        self._cnc_path.clear()
+        if self._cnc_path_item is not None:
+            self._cnc_path_item.clear()
+        self._cnc_pos_current = None
+        self._cnc_pos_target = None
+
+        # инициализация ROI по размеру карты
+        if self._roi is not None and self._x_axis.size and self._y_axis.size:
+            rect = QtCore.QRectF(
+                float(self._x_axis[0]),
+                float(self._y_axis[0]),
+                float(self._x_axis[-1] - self._x_axis[0]),
+                float(self._y_axis[-1] - self._y_axis[0]),
+            )
+            self._roi.setPos(rect.topLeft())
+            self._roi.setSize(rect.size())
+            self.roiChanged.emit(
+                rect.left(),
+                rect.top(),
+                rect.right(),
+                rect.bottom(),
+            )
+
     def reset_values(self):
         if self._z_values is not None:
             self._z_values.fill(np.nan)
@@ -262,135 +346,56 @@ class Map2DWidget(QtWidgets.QWidget):
             return
         if ix < 0 or ix >= self._z_values.shape[1]:
             return
+
         self._z_values[iy, ix] = float(value_db)
         self._visited[iy, ix] = 1
-        self._update_image()
+
+        # тяжёлый пересчёт делаем отложенно, пачкой
+        self._schedule_image_update(delay_ms=40)
         self._update_visited_overlay()
 
     def set_route(self, points: Sequence[Tuple[float, float]]):
-        """Задать маршрут как список (x, y) в координатах карты."""
-        # убрать старые линии
-        if self._route_past_item is not None:
-            self._plot.removeItem(self._route_past_item)
-            self._route_past_item = None
-        if self._route_future_item is not None:
-            self._plot.removeItem(self._route_future_item)
-            self._route_future_item = None
+        """
+        Задать маршрут сканирования (змейка и т.п.).
+        Рисуем:
+          * базовую линию маршрута (бледная, пунктир)
+          * поверх неё прогресс (яркая линия), управляется update_route_progress.
+        """
+        # сохраняем точки маршрута
+        self._route_points = list(points)
 
-        self._route_points_xy = list(points)
-        if not self._route_points_xy:
+        # убираем старый базовый маршрут
+        if self._route_item is not None:
+            self._plot.removeItem(self._route_item)
+            self._route_item = None
+
+        if not points:
+            # нет точек — очищаем прогресс
+            if self._route_progress_item is not None:
+                self._route_progress_item.setData([], [])
             return
 
-        xs = [p[0] for p in self._route_points_xy]
-        ys = [p[1] for p in self._route_points_xy]
+        xs = [p[0] for p in points]
+        ys = [p[1] for p in points]
 
-        # будущее (ещё не пройденный) маршрут — тусклый, пунктир
-        pen_future = pg.mkPen(
-            200, 140, 50, width=1, style=QtCore.Qt.PenStyle.DashLine
+        # базовая линия маршрута
+        pen = pg.mkPen(
+            200, 140, 50, 120,
+            width=1,
+            style=QtCore.Qt.PenStyle.DashLine,
         )
-        self._route_future_item = self._plot.plot(xs, ys, pen=pen_future)
-        self._route_future_item.setZValue(2)
+        self._route_item = self._plot.plot(xs, ys, pen=pen)
+        self._route_item.setZValue(3)
 
-        # пройденный — яркий, сплошной; пока пустой
-        pen_past = pg.mkPen(255, 200, 70, width=2)
-        self._route_past_item = self._plot.plot([], [], pen=pen_past)
-        self._route_past_item.setZValue(4)
-
-        self._update_route_visibility()
-
-    def update_route_progress(self, step_index: int):
-        """
-        step_index – индекс текущей точки маршрута (0..len-1).
-        Всё до неё считаем «пройденным», остальное – «будущим».
-        """
-        if not self._route_points_xy:
-            return
-
-        n = len(self._route_points_xy)
-        idx = int(np.clip(step_index, 0, n - 1))
-
-        past = self._route_points_xy[: idx + 1]
-        future = self._route_points_xy[idx:]
-
-        if self._route_past_item is not None:
-            xs = [p[0] for p in past]
-            ys = [p[1] for p in past]
-            self._route_past_item.setData(xs, ys)
-
-        if self._route_future_item is not None:
-            xs = [p[0] for p in future]
-            ys = [p[1] for p in future]
-            self._route_future_item.setData(xs, ys)
-    def set_route_visible(self, visible: bool):
-        self._show_route = bool(visible)
-        self._update_route_visibility()
-
-    def _update_route_visibility(self):
-        for item in (self._route_past_item, self._route_future_item):
-            if item is not None:
-                item.setVisible(self._show_route)
-
-    def enable_roi(self, enabled: bool):
-        """Включить/выключить прямоугольник ROI на карте."""
-        self._roi_enabled = bool(enabled)
-
-        if not self._roi_enabled:
-            if self._roi is not None:
-                self._plot.removeItem(self._roi)
-                self._roi = None
-            return
-
-        if self._x_axis is None or self._y_axis is None:
-            return
-
-        x0, x1 = float(self._x_axis[0]), float(self._x_axis[-1])
-        y0, y1 = float(self._y_axis[0]), float(self._y_axis[-1])
-
-        pos = (x0, y0)
-        size = (x1 - x0, y1 - y0)
-
-        if self._roi is None:
-            self._roi = pg.RectROI(
-                pos,
-                size,
-                pen=pg.mkPen(255, 255, 255, 120),
-                hoverPen=pg.mkPen(255, 200, 60, 200),
-            )
-            self._roi.addScaleHandle((1, 1), (0, 0))
-            self._roi.addScaleHandle((0, 0), (1, 1))
-            self._roi.sigRegionChanged.connect(self._on_roi_changed)
-            self._plot.addItem(self._roi)
-        else:
-            self._roi.setPos(pos)
-            self._roi.setSize(size)
-
-        self._on_roi_changed()
-
-    def _on_roi_changed(self):
-        if not self._roi_enabled or self._roi is None:
-            return
-        pos = self._roi.pos()
-        size = self._roi.size()
-        x_min = float(pos.x())
-        y_min = float(pos.y())
-        x_max = x_min + float(size.x())
-        y_max = y_min + float(size.y())
-        self.roiChanged.emit(x_min, y_min, x_max, y_max)
-
-    def get_roi_rect(self):
-        """Вернуть (x_min, y_min, x_max, y_max) или None, если ROI нет."""
-        if not self._roi_enabled or self._roi is None:
-            return None
-        pos = self._roi.pos()
-        size = self._roi.size()
-        x_min = float(pos.x())
-        y_min = float(pos.y())
-        x_max = x_min + float(size.x())
-        y_max = y_min + float(size.y())
-        return x_min, y_min, x_max, y_max
-
+        # прогресс пока пустой, заполнится через update_route_progress
+        if self._route_progress_item is not None:
+            self._route_progress_item.setData([], [])
 
     def set_current_position(self, x: float, y: float):
+        """
+        Обновление позиции головки/станка — без анимации, просто маркер.
+        Используется и сканером, и ручным джогом.
+        """
         if self._current_pos_item is None:
             self._current_pos_item = pg.ScatterPlotItem(
                 size=10,
@@ -399,12 +404,34 @@ class Map2DWidget(QtWidgets.QWidget):
             )
             self._current_pos_item.setZValue(9)
             self._plot.addItem(self._current_pos_item)
+
         self._current_pos_item.setData([x], [y])
+
 
     def clear_current_position(self):
         if self._current_pos_item is not None:
             self._plot.removeItem(self._current_pos_item)
             self._current_pos_item = None
+        self._cnc_pos_current = None
+        self._cnc_pos_target = None
+
+    # публичные методы для ROI (если понадобятся из MainWindow позже)
+
+    def set_roi_visible(self, visible: bool):
+        if self._roi is not None:
+            self._roi.setVisible(bool(visible))
+
+    def set_roi_rect(self, rect: QtCore.QRectF):
+        if self._roi is not None:
+            self._roi.setPos(rect.topLeft())
+            self._roi.setSize(rect.size())
+            self.roiChanged.emit(rect)
+
+    def get_roi_rect(self) -> Optional[QtCore.QRectF]:
+        if self._roi is None:
+            return None
+        b = self._roi.parentBounds()
+        return QtCore.QRectF(b)
 
     def set_colormap(self, name: str):
         self.config.colormap = name
@@ -466,7 +493,6 @@ class Map2DWidget(QtWidgets.QWidget):
         np.savetxt(filename, data, delimiter=";", fmt="%.6f")
 
     def get_grid_data(self):
-        """Return (x_axis, y_axis, z_values, visited) copies for external use."""
         if self._x_axis is None or self._y_axis is None or self._z_values is None:
             return None, None, None, None
         x = self._x_axis.copy()
@@ -480,6 +506,7 @@ class Map2DWidget(QtWidgets.QWidget):
     # --------------------------------------------------------
 
     def _update_image(self):
+        self._pending_update = False  # <--- ДО ЛЮБОЙ ЛОГИКИ
         if self._z_values is None:
             self._image_item.clear()
             return
@@ -610,6 +637,93 @@ class Map2DWidget(QtWidgets.QWidget):
             if 0 <= iy < self._hover_mask.shape[0] and 0 <= ix < self._hover_mask.shape[1]:
                 self._hover_mask[iy, ix] = 1
         self._hover_item.setImage(self._hover_mask, autoLevels=False)
+
+    # --------------------------------------------------------
+    # CNC animation & trail
+    # --------------------------------------------------------
+
+    def _on_cnc_anim_step(self):
+        now = time.time()
+
+        if self._cnc_pos_current is None and self._cnc_pos_target is None:
+            self._cnc_anim_timer.stop()
+            return
+
+        if self._cnc_pos_current is None:
+            self._cnc_pos_current = self._cnc_pos_target
+
+        cx, cy = self._cnc_pos_current
+        tx, ty = self._cnc_pos_target if self._cnc_pos_target is not None else self._cnc_pos_current
+        dx = tx - cx
+        dy = ty - cy
+        dist2 = dx * dx + dy * dy
+
+        if dist2 < 1e-4:
+            self._cnc_pos_current = (tx, ty)
+        else:
+            step = 0.3  # скорость "подползания"
+            self._cnc_pos_current = (cx + dx * step, cy + dy * step)
+
+        if self._current_pos_item is not None and self._cnc_pos_current is not None:
+            px, py = self._cnc_pos_current
+            self._current_pos_item.setData([px], [py])
+
+        self._update_cnc_path_trail(now)
+
+        if (
+            self._cnc_pos_target is None
+            and not self._cnc_path
+        ):
+            self._cnc_anim_timer.stop()
+
+    def _update_cnc_path_trail(self, now: float):
+        max_age = self._cnc_path_max_age_s
+
+        while self._cnc_path and (now - self._cnc_path[0][2]) > max_age:
+            self._cnc_path.popleft()
+
+        if not self._cnc_path or self._cnc_path_item is None:
+            self._cnc_path_item.clear()
+            return
+
+        spots = []
+        for (x, y, t0) in self._cnc_path:
+            age = now - t0
+            rel = max(0.0, min(1.0, age / max_age))
+            alpha = int(255 * (1.0 - rel) ** 1.5)
+            if alpha <= 0:
+                continue
+            spots.append(
+                {
+                    "pos": (x, y),
+                    "brush": pg.mkBrush(255, 200, 120, alpha),
+                    "size": 4,
+                }
+            )
+
+        if spots:
+            self._cnc_path_item.setData(spots=spots)
+        else:
+            self._cnc_path_item.clear()
+
+    # --------------------------------------------------------
+    # ROI handling
+    # --------------------------------------------------------
+
+    def _on_roi_region_changed(self):
+        """Вызывается, когда пользователь двигает/масштабирует ROI мышкой."""
+        if self._roi is None:
+            return
+
+        b = self._roi.parentBounds()  # QRectF в координатах карты
+        rect = QtCore.QRectF(b)
+
+        x_min = rect.left()
+        y_min = rect.top()
+        x_max = rect.right()
+        y_max = rect.bottom()
+
+        self.roiChanged.emit(x_min, y_min, x_max, y_max)
 
     # --------------------------------------------------------
     # MOUSE & CONTEXT MENU
@@ -808,3 +922,55 @@ class Map2DWidget(QtWidgets.QWidget):
             self.set_colormap("plasma")
         elif action == act_cm_turbo:
             self.set_colormap("turbo")
+
+    # --------------------------------------------------------
+    # ROI & ROUTE CONTROL API (используется MainWindow)
+    # --------------------------------------------------------
+
+    def enable_roi(self, enabled: bool):
+        """Показать/спрятать прямоугольник ROI."""
+        if self._roi is not None:
+            self._roi.setVisible(bool(enabled))
+
+    def set_route_visible(self, visible: bool):
+        """Показать/спрятать линию маршрута и прогресс."""
+        vis = bool(visible)
+        if self._route_item is not None:
+            self._route_item.setVisible(vis)
+        if self._route_progress_item is not None:
+            self._route_progress_item.setVisible(vis)
+
+    def update_route_progress(self, step_idx: int):
+        """
+        Подсветка уже пройденного участка маршрута.
+        step_idx — номер точки в self._route_points (0..N-1).
+        """
+        if not self._route_points:
+            if self._route_progress_item is not None:
+                self._route_progress_item.setData([], [])
+            return
+
+        if self._route_progress_item is None:
+            # создаём оверлей для прогресса при первом вызове
+            self._route_progress_item = self._plot.plot(
+                [], [],
+                pen=pg.mkPen(255, 210, 120, width=2),
+            )
+            self._route_progress_item.setZValue(4)
+
+        n = len(self._route_points)
+        idx = max(0, min(step_idx, n - 1))
+
+        xs = [p[0] for p in self._route_points[: idx + 1]]
+        ys = [p[1] for p in self._route_points[: idx + 1]]
+        self._route_progress_item.setData(xs, ys)
+
+
+    def _schedule_image_update(self, delay_ms: int = 40):
+        """
+        Отложить тяжёлое обновление heatmap'а.
+        Несколько вызовов подряд схлопываются в одно обновление.
+        """
+        if not self._pending_update:
+            self._pending_update = True
+            self._update_timer.start(delay_ms)

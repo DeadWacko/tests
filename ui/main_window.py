@@ -34,6 +34,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle("EMI Scanner — 2D / 3D / Spectrum DEMO")
         self.resize(1500, 900)
 
+        # счётчик измеренных точек сканера
+        self._scan_step_idx: int = 0
+
         # ---- логгер ----
         self.log_service = LogService()
         self.log_widget = LogWidget(self.log_service)
@@ -511,9 +514,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def start_scan(self):
         self.map_widget.reset_values()
-        self._scan_step_idx = 0
         self._set_scan_status_style("run")
         self.log_service.log("INFO", "Scan started", module="scan")
+
+        self._scan_step_idx = 0   # сброс
         self.simulator.start()
 
     def stop_scan(self):
@@ -541,29 +545,36 @@ class MainWindow(QtWidgets.QMainWindow):
         if not np.isfinite(map_val):
             map_val = float(value_db)
 
+        # обновляем карту и маркер
         self.map_widget.set_value_by_index(ix, iy, map_val)
         self.map_widget.set_current_position(x, y)
 
-        x_axis, y_axis, z_vals, visited = self.map_widget.get_grid_data()
-        if z_vals is not None:
-            self.map3d_widget.update_from_map(
-                x_axis,
-                y_axis,
-                z_vals,
-                visited,
-                colormap_name=self.map_config.colormap,
-            )
+        # обновляем прогресс маршрута (если есть)
+        self._scan_step_idx += 1
+        try:
+            self.map_widget.update_route_progress(self._scan_step_idx)
+        except AttributeError:
+            # если вдруг метода нет / ещё не добавлен – просто молча пропускаем
+            pass
 
-        # лог сверяем с тем, что реально попало на карту
+        # 3D обновляем не на КАЖДОМ шаге, а, например, раз в 5 точек
+        if self._scan_step_idx % 5 == 0 or not self.simulator.is_running():
+            x_axis, y_axis, z_vals, visited = self.map_widget.get_grid_data()
+            if z_vals is not None:
+                self.map3d_widget.update_from_map(
+                    x_axis,
+                    y_axis,
+                    z_vals,
+                    visited,
+                    colormap_name=self.map_config.colormap,
+                )
+
+        # логируем измерение
         self.log_service.log(
             "TRACE",
             f"Measured point ix={ix}, iy={iy}, x={x:.2f}, y={y:.2f}, value={map_val:.2f} dB",
             module="scan",
         )
-
-        # обновляем визуализацию пройденного/будущего маршрута
-        self.map_widget.update_route_progress(self._scan_step_idx)
-        self._scan_step_idx += 1
 
     def on_spectrum_updated(self, freqs, mags):
         # сохраняем сырые данные
