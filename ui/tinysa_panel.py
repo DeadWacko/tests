@@ -6,8 +6,10 @@ from typing import Optional, Callable
 
 from PyQt6 import QtWidgets, QtCore
 
-from core import TinySADevice, TinySAConfig, list_cnc_ports
+from core import TinySADevice, TinySAConfig
+from core.cnc_controller import list_cnc_ports
 from widgets.status_led import StatusLed
+
 
 
 class TinySaPanel(QtWidgets.QGroupBox):

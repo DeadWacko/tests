@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 
+
 @dataclass
 class TinySAConfig:
     """Простая конфигурация TinySA (пока без жёсткой привязки к протоколу)."""
