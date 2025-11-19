@@ -274,3 +274,37 @@ class CncPanel(QtWidgets.QGroupBox):
         except Exception as e:
             self.sig_info.emit(f"[CNC] Jog error: {e}")
             self.led_status.set_error()
+
+    # --------------------------------------------------------
+    # PUBLIC API
+    # --------------------------------------------------------
+
+    def is_connected(self) -> bool:
+        """
+        Простой флаг: подключен ли сейчас контроллер CNC.
+        """
+        return self._ctrl is not None
+
+    def move_to_xy(self, x: float, y: float) -> bool:
+        """
+        Абсолютное перемещение в точку (x, y) в миллиметрах.
+        Использует тот же feed, что и JOG.
+        Возвращает True при успехе, False при ошибке/отсутствии подключения.
+        """
+        if self._ctrl is None:
+            self.sig_info.emit("[CNC] Not connected")
+            self.led_status.flash()
+            return False
+
+        feed = float(self.feed_spin.value())
+        try:
+            self.sig_info.emit(
+                f"[CNC] Move to X={x:.3f} Y={y:.3f} at F{feed:.1f}"
+            )
+            self._ctrl.move_xy(x, y, feed)
+            self.led_status.flash()
+            return True
+        except Exception as e:
+            self.sig_info.emit(f"[CNC] Move error: {e}")
+            self.led_status.set_error()
+            return False

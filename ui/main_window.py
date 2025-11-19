@@ -5,19 +5,22 @@ from typing import List, Optional, Tuple
 import numpy as np
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from core import MeasurementSettings, CalibrationProfile, MeasurementPipeline, ScanSimulator
-
+from core import (
+    MeasurementSettings,
+    CalibrationProfile,
+    MeasurementPipeline,
+    ScanSimulator,
+    TinySADevice,
+    TinySAConfig,
+)
 from core.scan_planner import ScanGridParams, generate_serpentine
-
 from core.cnc_controller import CNCController
+
 from ui.cnc_panel import CncPanel
+from ui.tinysa_panel import TinySaPanel
 
 from logging_ext.log_widget import LogWidget
 from logging_ext.logservice import LogService
-from logging_ext.models import LogLevel
-
-from core import TinySADevice, TinySAConfig
-from ui.tinysa_panel import TinySaPanel
 
 from widgets import (
     CardFrame,
@@ -34,15 +37,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle("EMI Scanner — 2D / 3D / Spectrum DEMO")
         self.resize(1500, 900)
 
-        # счётчик измеренных точек сканера
-        self._scan_step_idx: int = 0
+        # --- внутреннее состояние ---
+        self._scan_step_idx: int = 0  # счётчик измеренных точек симулятора
+        self._cursor_x: float = float("nan")
+        self._cursor_y: float = float("nan")
+
+        # Режим "Move CNC to cursor"
+        self._move_to_cursor_mode: bool = False
+
+        # текущий ROI (x_min, y_min, x_max, y_max)
+        self._roi_rect: Optional[Tuple[float, float, float, float]] = None
+
+        # последние спектры
+        self._last_freqs: Optional[np.ndarray] = None
+        self._last_raw_mags: Optional[np.ndarray] = None
+        self._last_map_value: float = float("nan")
 
         # ---- логгер ----
         self.log_service = LogService()
         self.log_widget = LogWidget(self.log_service)
         self.log_service.log("INFO", "EMI Scanner UI initialized", module="main")
 
-        # 2D map config
+        # ---- 2D MAP ----
         self.map_config = Map2DConfig(
             colormap="plasma",
             dynamic_range_db=35.0,
@@ -54,7 +70,16 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.map_widget = Map2DWidget(config=self.map_config)
 
-        # Measurement pipeline
+        # сигналы от карты
+        self.map_widget.pointHovered.connect(self.on_cursor_hover)
+        self.map_widget.statsUpdated.connect(self.on_stats_updated)
+        self.map_widget.roiChanged.connect(self.on_roi_changed)
+        self.map_widget.pointClicked.connect(self.on_map_clicked)
+
+        self.map_card = CardFrame("EMI MAP 2D")
+        self.map_card.setWidget(self.map_widget)
+
+        # ---- Measurement pipeline ----
         self.measurement_settings = MeasurementSettings(
             map_freq_min=30.0,
             map_freq_max=1000.0,
@@ -67,81 +92,58 @@ class MainWindow(QtWidgets.QMainWindow):
             self.measurement_settings, self.calibration_profile
         )
 
-        # последние сырые и обработанные данные спектра
-        self._last_freqs: Optional[np.ndarray] = None
-        self._last_raw_mags: Optional[np.ndarray] = None
-        self._last_map_value: float = float("nan")
-
-        # индекс шага сканирования (для подсветки маршрута)
-        self._scan_step_idx: int = 0
-
-        # текущий ROI (x_min, y_min, x_max, y_max)
-        self._roi_rect = None
-
-        self.map_widget.pointHovered.connect(self.on_cursor_hover)
-        self.map_widget.statsUpdated.connect(self.on_stats_updated)
-        self.map_widget.roiChanged.connect(self.on_roi_changed)
-
-        # wrap 2D map into card
-        self.map_card = CardFrame("EMI MAP 2D")
-        self.map_card.setWidget(self.map_widget)
-
-        # ---- CNC PANEL ----
+        # ---- CNC + TinySA панели (левая колонка) ----
         self.cnc_panel = CncPanel(
             controller_factory=lambda port: CNCController(port),
             parent=self,
         )
 
-        # ---- TinySA PANEL (пока заглушка) ----
         self.tinysa_panel = TinySaPanel(
             device_factory=lambda port: TinySADevice(),
             parent=self,
         )
 
-        # Левая колонка: CONTROL (CNC + потом TinySA)
-        self._build_control_panel()
-
-        # signals from map
-        self.map_widget.pointHovered.connect(self.on_cursor_hover)
-        self.map_widget.statsUpdated.connect(self.on_stats_updated)
-
-        # signals from CNC panel
+        # сигналы CNC
         self.cnc_panel.sig_info.connect(self.on_cnc_info)
         self.cnc_panel.sig_status.connect(self.on_cnc_status)
 
-        # signals from TinySA panel
+        # сигналы TinySA
         self.tinysa_panel.sig_info.connect(self.on_tinysa_info)
-        self.tinysa_panel.sig_connection_changed.connect(self.on_tinysa_connection_changed)
+        self.tinysa_panel.sig_connection_changed.connect(
+            self.on_tinysa_connection_changed
+        )
         self.tinysa_panel.sig_config_changed.connect(self.on_tinysa_config_changed)
 
-        # side (status + log) panel
+        # левый CONTROL
+        self._build_control_panel()
+
+        # ---- STATUS + LOG (правая колонка) ----
         self._build_side_panel()
 
-        # 3D card
+        # ---- 3D вид ----
         self.map3d_widget = Map3DWidget()
         self.map3d_card = CardFrame("3D FIELD VIEW")
         self.map3d_card.setWidget(self.map3d_widget)
 
-        # spectrum panel (уже CardFrame)
+        # ---- Spectrum panel (верхняя центральная зона) ----
         self.spectrum_panel = SpectrumPanel()
 
-        # ---------- layout: сверху спектр + статус, снизу 2D + 3D ----------
+        # ---------- layout: слева CONTROL, по центру карты, справа STATUS+LOG ----------
 
-        # top: ONLY CURRENT SPECTRUM
+        # top: только CURRENT SPECTRUM
         top_widget = QtWidgets.QWidget()
         top_layout = QtWidgets.QHBoxLayout(top_widget)
         top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.setSpacing(6)
         top_layout.addWidget(self.spectrum_panel, stretch=1)
 
-        # bottom: splitter with 2D MAP + 3D
+        # bottom: 2D MAP + 3D
         bottom_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         bottom_split.addWidget(self.map_card)
         bottom_split.addWidget(self.map3d_card)
-        bottom_split.setStretchFactor(0, 3)  # 2D шире
+        bottom_split.setStretchFactor(0, 3)
         bottom_split.setStretchFactor(1, 1)
 
-        # центральная колонка (середина): сверху спектр, снизу 2D+3D
         middle_widget = QtWidgets.QWidget()
         middle_layout = QtWidgets.QVBoxLayout(middle_widget)
         middle_layout.setContentsMargins(0, 0, 0, 0)
@@ -149,7 +151,6 @@ class MainWindow(QtWidgets.QMainWindow):
         middle_layout.addWidget(top_widget, stretch=2)
         middle_layout.addWidget(bottom_split, stretch=2)
 
-        # общий layout: слева CONTROL, по центру карты, справа STATUS+LOG
         central = QtWidgets.QWidget()
         h_layout = QtWidgets.QHBoxLayout(central)
         h_layout.setContentsMargins(4, 4, 4, 4)
@@ -161,12 +162,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.setCentralWidget(central)
 
-        # grid
+        # ---- GRID / ROUTE / SIMULATOR ----
         x_axis = np.arange(0, 32, 2, dtype=float)
         y_axis = np.arange(0, 33, 3, dtype=float)
         self.map_widget.setup_grid(x_axis, y_axis)
 
-        # route
         route_points: List[Tuple[float, float]] = []
         for iy, y in enumerate(y_axis):
             xs = x_axis if (iy % 2 == 0) else x_axis[::-1]
@@ -174,17 +174,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 route_points.append((float(x), float(y)))
         self.map_widget.set_route(route_points)
 
-        # simulator
         self.simulator = ScanSimulator(x_axis, y_axis, interval_ms=60, parent=self)
         self.simulator.pointMeasured.connect(self.on_point_measured)
         self.simulator.spectrumUpdated.connect(self.on_spectrum_updated)
 
-        # toolbar
+        # ---- Toolbar ----
         self._build_toolbar()
-
-        # signals from map
-        self.map_widget.pointHovered.connect(self.on_cursor_hover)
-        self.map_widget.statsUpdated.connect(self.on_stats_updated)
 
     # --------------------------------------------------------
     # UI BUILDING
@@ -196,7 +191,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.setIconSize(QtCore.QSize(20, 20))
         self.addToolBar(QtCore.Qt.ToolBarArea.TopToolBarArea, tb)
 
-        # start
+        # start / stop
         self.act_start = QtGui.QAction("Старт сканирования", self)
         self.act_start.triggered.connect(self.start_scan)
         tb.addAction(self.act_start)
@@ -216,7 +211,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         tb.addSeparator()
 
-        # speed slider
+        # speed slider (интервал таймера симулятора)
         lbl_speed = QtWidgets.QLabel("Скорость: ")
         lbl_speed.setStyleSheet("color: #ffebc5;")
         tb.addWidget(lbl_speed)
@@ -259,7 +254,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         tb.addSeparator()
 
-        # чекбокс для wireframe на 3D
+        # wireframe 3D
         self.chk_wire = QtWidgets.QCheckBox("Wireframe 3D")
         self.chk_wire.setChecked(True)
         self.chk_wire.setStyleSheet("color: #ffebc5;")
@@ -270,7 +265,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         tb.addSeparator()
 
-        # чекбокс "Show route"
+        # Show route
         self.chk_route = QtWidgets.QCheckBox("Show route")
         self.chk_route.setChecked(True)
         self.chk_route.setStyleSheet("color: #ffebc5;")
@@ -288,9 +283,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_roi.toggled.connect(self.on_roi_toggled)
         tb.addWidget(self.chk_roi)
 
-        # кнопка "Apply ROI → Route"
+        # Apply ROI → Route
         self.btn_apply_roi = QtWidgets.QToolButton()
         self.btn_apply_roi.setText("Apply ROI")
+        self.btn_apply_roi.setToolTip("Построить маршрут по текущему ROI")
         self.btn_apply_roi.clicked.connect(self.on_apply_roi_to_route)
         tb.addWidget(self.btn_apply_roi)
 
@@ -304,14 +300,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.step_x_spin = QtWidgets.QDoubleSpinBox()
         self.step_x_spin.setRange(0.1, 100.0)
         self.step_x_spin.setDecimals(2)
-        self.step_x_spin.setValue(2.0)  # как в исходной сетке
+        self.step_x_spin.setValue(2.0)
         tb.addWidget(self.step_x_spin)
 
         self.step_y_spin = QtWidgets.QDoubleSpinBox()
         self.step_y_spin.setRange(0.1, 100.0)
         self.step_y_spin.setDecimals(2)
-        self.step_y_spin.setValue(3.0)  # как в исходной сетке
+        self.step_y_spin.setValue(3.0)
         tb.addWidget(self.step_y_spin)
+
+        tb.addSeparator()
 
         # fixed range
         lbl_fixed = QtWidgets.QLabel("Fixed min/max: ")
@@ -495,21 +493,49 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log_widget.setMinimumHeight(180)
         layout.addWidget(self.log_widget, stretch=1)
 
-        # layout.addSpacing(8)
-        #
-        # sep_cnc = QtWidgets.QFrame()
-        # sep_cnc.setFrameShape(QtWidgets.QFrame.Shape.HLine)
-        # sep_cnc.setStyleSheet("color: #444;")
-        # layout.addWidget(sep_cnc)
-        #
-        # cnc_title = QtWidgets.QLabel("CNC CONTROL")
-        # cnc_title.setStyleSheet("color: #ffde9a; font-size: 11px; font-weight: bold;")
-        # layout.addWidget(cnc_title)
-        #
-        # layout.addWidget(self.cnc_panel)
+    def _build_control_panel(self):
+        """
+        Левая колонка: уже созданные cnc_panel и tinysa_panel.
+        """
+        self.control_card = CardFrame("CONTROL PANEL")
+        frame = self.control_card
+
+        layout = frame.inner_layout()
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+
+        title_cnc = QtWidgets.QLabel("CNC CONTROL")
+        title_cnc.setStyleSheet("color: #bbb; font-weight: bold;")
+        layout.addWidget(title_cnc)
+
+        layout.addWidget(self.cnc_panel)
+
+        # Move-to-cursor кнопка
+        self.btn_move_to_cursor = QtWidgets.QToolButton()
+        self.btn_move_to_cursor.setText("Move CNC to cursor")
+        self.btn_move_to_cursor.setCheckable(True)
+        self.btn_move_to_cursor.setToolTip(
+            "Режим: клик по 2D-карте двигает CNC в ближайшую точку сетки"
+        )
+        self.btn_move_to_cursor.toggled.connect(self.on_move_to_cursor_toggled)
+        layout.addWidget(self.btn_move_to_cursor)
+
+        sep = QtWidgets.QFrame()
+        sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+        sep.setStyleSheet("color: #444;")
+        layout.addWidget(sep)
+
+        title_tsa = QtWidgets.QLabel("TinySA ULTRA")
+        title_tsa.setStyleSheet(
+            "color: #ffde9a; font-size: 11px; font-weight: bold;"
+        )
+        layout.addWidget(title_tsa)
+        layout.addWidget(self.tinysa_panel)
+
+        layout.addStretch()
 
     # --------------------------------------------------------
-    # SLOTS
+    # SLOTS / LOGIC
     # --------------------------------------------------------
 
     def start_scan(self):
@@ -517,7 +543,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_scan_status_style("run")
         self.log_service.log("INFO", "Scan started", module="scan")
 
-        self._scan_step_idx = 0   # сброс
+        self._scan_step_idx = 0
         self.simulator.start()
 
     def stop_scan(self):
@@ -545,19 +571,16 @@ class MainWindow(QtWidgets.QMainWindow):
         if not np.isfinite(map_val):
             map_val = float(value_db)
 
-        # обновляем карту и маркер
         self.map_widget.set_value_by_index(ix, iy, map_val)
         self.map_widget.set_current_position(x, y)
 
-        # обновляем прогресс маршрута (если есть)
         self._scan_step_idx += 1
         try:
             self.map_widget.update_route_progress(self._scan_step_idx)
         except AttributeError:
-            # если вдруг метода нет / ещё не добавлен – просто молча пропускаем
             pass
 
-        # 3D обновляем не на КАЖДОМ шаге, а, например, раз в 5 точек
+        # 3D обновляем не на каждом шаге, а, например, раз в 5 точек
         if self._scan_step_idx % 5 == 0 or not self.simulator.is_running():
             x_axis, y_axis, z_vals, visited = self.map_widget.get_grid_data()
             if z_vals is not None:
@@ -569,7 +592,6 @@ class MainWindow(QtWidgets.QMainWindow):
                     colormap_name=self.map_config.colormap,
                 )
 
-        # логируем измерение
         self.log_service.log(
             "TRACE",
             f"Measured point ix={ix}, iy={iy}, x={x:.2f}, y={y:.2f}, value={map_val:.2f} dB",
@@ -577,28 +599,26 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
     def on_spectrum_updated(self, freqs, mags):
-        # сохраняем сырые данные
         self._last_freqs = np.asarray(freqs, dtype=float)
         self._last_raw_mags = np.asarray(mags, dtype=float)
 
-        # прогон через pipeline
         processed, map_val = self.pipeline.process(
             self._last_freqs, self._last_raw_mags
         )
         self._last_map_value = map_val
 
-        # обновляем отрисовку спектра
         self.spectrum_panel.update_spectrum(self._last_freqs, processed)
 
     def on_cursor_hover(self, x: float, y: float, v: float):
         if np.isfinite(v):
+            self._cursor_x = float(x)
+            self._cursor_y = float(y)
+
             self.lbl_cursor_xy.setText(f"X: {x:.2f} мм,  Y: {y:.2f} мм")
             self.lbl_cursor_val.setText(f"Value: {v:.2f} {self.map_config.unit}")
 
-            # маркер на 3D
             self.map3d_widget.set_probe_marker(x, y)
 
-            # probe спектра, если сканер сейчас не сканирует
             if not self.simulator.is_running():
                 freqs, mags, _ = self.simulator.probe_spectrum(x, y)
                 self.spectrum_panel.update_spectrum(freqs, mags)
@@ -608,12 +628,15 @@ class MainWindow(QtWidgets.QMainWindow):
                     module="probe",
                 )
         else:
+            self._cursor_x = float("nan")
+            self._cursor_y = float("nan")
+
             self.lbl_cursor_xy.setText("X: -,  Y: - (мм)")
             self.lbl_cursor_val.setText("Value: -")
             self.map3d_widget.clear_probe_marker()
 
     def on_stats_updated(
-            self, peak: float, avg: float, std: float, measured: int, total: int
+        self, peak: float, avg: float, std: float, measured: int, total: int
     ):
         if np.isfinite(peak):
             self.lbl_peak_big.setText(f"{peak:.2f} {self.map_config.unit}")
@@ -642,7 +665,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log_service.log("DEBUG", "ROI disabled", module="ui")
 
     def on_roi_changed(self, x_min: float, y_min: float, x_max: float, y_max: float):
-        # просто запоминаем прямоугольник; тут уже нормализованные координаты
         self._roi_rect = (x_min, y_min, x_max, y_max)
         self.log_service.log(
             "TRACE",
@@ -651,16 +673,11 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
     def on_apply_roi_to_route(self):
-        """
-        Строим новую сетку и серпантинный маршрут по текущему ROI
-        с шагами step_x/step_y, и под это пересоздаём симулятор.
-        """
         if self._roi_rect is None:
             self.log_service.log("WARN", "Cannot apply ROI: ROI is not set", module="roi")
             return
 
         x_min, y_min, x_max, y_max = self._roi_rect
-        # на всякий случай нормализуем
         x0, x1 = sorted((x_min, x_max))
         y0, y1 = sorted((y_min, y_max))
 
@@ -685,24 +702,19 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             return
 
-        # перестраиваем карту под новую сетку
         self.map_widget.setup_grid(xs, ys)
         self.map_widget.set_route(path_xy)
         self.map_widget.set_route_visible(self.chk_route.isChecked())
         self._scan_step_idx = 0
 
-        # пересоздаём симулятор под новые оси
         was_running = self.simulator.is_running()
         if was_running:
             self.simulator.stop()
 
-        # ВАЖНО: используем тот же interval, что и у слайдера скорости
         interval_ms = int(self.speed_slider.value())
         self.simulator = ScanSimulator(xs, ys, interval_ms=interval_ms, parent=self)
         self.simulator.pointMeasured.connect(self.on_point_measured)
         self.simulator.spectrumUpdated.connect(self.on_spectrum_updated)
-
-        # подсовываем маршрут по индексам
         self.simulator.set_path(path_ij)
 
         self.log_service.log(
@@ -714,72 +726,93 @@ class MainWindow(QtWidgets.QMainWindow):
         if was_running:
             self.simulator.start()
 
+    # --------------------------------------------------------
+    # CNC / TinySA взаимодействие
+    # --------------------------------------------------------
+
     def on_cnc_info(self, text: str):
-        """Логируем события CNC в общий лог."""
         self.log_service.log("INFO", text, module="cnc")
 
     def on_cnc_status(self, x: float, y: float, z: float):
-        """
-        Обновляем маркер на 2D карте по положению CNC.
-        Пока просто ставим текущую позицию — ничего не "гоняет" скан.
-        """
         try:
             self.map_widget.set_current_position(x, y)
         except Exception:
             pass
 
-    def _build_control_panel(self):
-        """
-        Левая колонка: CNC + TinySA.
-        """
-        self.control_card = CardFrame("CONTROL PANEL")
-        frame = self.control_card
-
-        layout = frame.inner_layout()
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(8)
-
-        # --- CNC ---
-        title_cnc = QtWidgets.QLabel("CNC CONTROL")
-        title_cnc.setStyleSheet(
-            "color: #ffde9a; font-size: 11px; font-weight: bold;"
-        )
-        layout.addWidget(title_cnc)
-        layout.addWidget(self.cnc_panel)
-
-        # разделитель
-        sep = QtWidgets.QFrame()
-        sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
-        sep.setStyleSheet("color: #444;")
-        layout.addWidget(sep)
-
-        # --- TinySA ---
-        title_tsa = QtWidgets.QLabel("TinySA ULTRA")
-        title_tsa.setStyleSheet(
-            "color: #ffde9a; font-size: 11px; font-weight: bold;"
-        )
-        layout.addWidget(title_tsa)
-        layout.addWidget(self.tinysa_panel)
-
-        layout.addStretch()
-
     def on_tinysa_info(self, text: str):
-        """Лог TinySA → общий логгер."""
         self.log_service.log("INFO", text, module="tinysa")
 
     def on_tinysa_connection_changed(self, connected: bool):
-        # Пока просто залогируем; потом можем менять поведение пайплайна.
         state = "connected" if connected else "disconnected"
         self.log_service.log("DEBUG", f"TinySA {state}", module="tinysa")
 
     def on_tinysa_config_changed(self, cfg: TinySAConfig):
-        # Сейчас ничего не делаем; позже сюда прилепим связь с MeasurementPipeline.
         self.log_service.log(
             "DEBUG",
-            (f"TinySA config updated: {cfg.start_freq_mhz:.3f}-{cfg.stop_freq_mhz:.3f} MHz, "
-             f"ref={cfg.ref_level_db:.1f} dB, RBW={cfg.rbw_khz:.1f} kHz, "
-             f"VBW={cfg.vbw_khz:.1f} kHz, det={cfg.detector}, trace={cfg.trace_mode}"),
+            (
+                f"TinySA config updated: "
+                f"{cfg.start_freq_mhz:.3f}-{cfg.stop_freq_mhz:.3f} MHz, "
+                f"ref={cfg.ref_level_db:.1f} dB, RBW={cfg.rbw_khz:.1f} kHz, "
+                f"VBW={cfg.vbw_khz:.1f} kHz, det={cfg.detector}, trace={cfg.trace_mode}"
+            ),
             module="tinysa",
         )
 
+    # --------------------------------------------------------
+    # Move CNC to cursor
+    # --------------------------------------------------------
 
+    def on_move_to_cursor_toggled(self, checked: bool):
+        self._move_to_cursor_mode = checked
+        if checked:
+            self.log_service.log(
+                "INFO",
+                "Move-to-cursor ON: кликай по 2D карте, CNC поедет в ближайшую точку сетки.",
+                module="ui",
+            )
+        else:
+            self.log_service.log("INFO", "Move-to-cursor OFF.", module="ui")
+
+    def on_map_clicked(self, x: float, y: float, v: float):
+        self._cursor_x = float(x)
+        self._cursor_y = float(y)
+
+        if not self._move_to_cursor_mode:
+            return
+
+        if not self.cnc_panel.is_connected():
+            self.log_service.log(
+                "WARN",
+                "Move-to-cursor: CNC не подключен.",
+                module="ui",
+            )
+            return
+
+        x_axis, y_axis, _, _ = self.map_widget.get_grid_data()
+        if x_axis is None or y_axis is None:
+            self.log_service.log(
+                "WARN",
+                "Move-to-cursor: сетка карты не инициализирована.",
+                module="ui",
+            )
+            return
+
+        x_arr = np.asarray(x_axis, dtype=float)
+        y_arr = np.asarray(y_axis, dtype=float)
+
+        x_snap = float(x_arr[np.argmin(np.abs(x_arr - x))])
+        y_snap = float(y_arr[np.argmin(np.abs(y_arr - y))])
+
+        self.log_service.log(
+            "INFO",
+            f"Move-to-cursor: click=({x:.2f}, {y:.2f}) мм → snap=({x_snap:.2f}, {y_snap:.2f}) мм",
+            module="ui",
+        )
+
+        ok = self.cnc_panel.move_to_xy(x_snap, y_snap)
+        if not ok:
+            self.log_service.log(
+                "WARN",
+                "Move-to-cursor: перемещение не удалось.",
+                module="ui",
+            )
