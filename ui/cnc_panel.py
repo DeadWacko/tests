@@ -61,8 +61,23 @@ class CncPanel(QtWidgets.QGroupBox):
         self.btn_refresh = QtWidgets.QPushButton("⟳")
         self.btn_refresh.setFixedWidth(26)
 
+        # мини-LEDы TX/RX
+        self.led_tx = StatusLed(diameter=8)
+        self.led_rx = StatusLed(diameter=8)
+
         row_port.addWidget(lbl_port)
         row_port.addWidget(self.cmb_port, stretch=1)
+        # индикаторы TX/RX справа от выбора порта
+        lbl_tx = QtWidgets.QLabel("TX")
+        lbl_tx.setStyleSheet("color: #ffebc5; font-size: 9px;")
+        lbl_rx = QtWidgets.QLabel("RX")
+        lbl_rx.setStyleSheet("color: #ffebc5; font-size: 9px;")
+
+        row_port.addWidget(lbl_tx)
+        row_port.addWidget(self.led_tx)
+        row_port.addWidget(lbl_rx)
+        row_port.addWidget(self.led_rx)
+
         row_port.addWidget(self.btn_refresh)
 
         layout.addLayout(row_port)
@@ -231,6 +246,16 @@ class CncPanel(QtWidgets.QGroupBox):
         self._poll_timer.start()
         self.led_status.flash()
 
+        # привязываем индикаторы TX/RX
+        try:
+            self._ctrl.set_io_callbacks(
+                on_tx=lambda: self.led_tx.flash(),
+                on_rx=lambda: self.led_rx.flash(),
+            )
+        except AttributeError:
+            # на случай старой версии контроллера без callback-API
+            self.sig_info.emit("[CNC] В контроллере нет set_io_callbacks (TX/RX LEDs отключены)")
+
     def _disconnect(self):
         if self._ctrl is not None:
             try:
@@ -245,6 +270,9 @@ class CncPanel(QtWidgets.QGroupBox):
         self.sig_info.emit("[CNC] Отключено")
         self._poll_timer.stop()
         self.led_status.flash()
+
+        self.led_tx.set_off()
+        self.led_rx.set_off()
 
     def _poll_status(self):
         if self._ctrl is None:
@@ -301,7 +329,7 @@ class CncPanel(QtWidgets.QGroupBox):
             self.sig_info.emit(
                 f"[CNC] Move to X={x:.3f} Y={y:.3f} at F{feed:.1f}"
             )
-            self._ctrl.move_xy(x, y, feed)
+            self._ctrl.move_xy_async(x, y, feed)
             self.led_status.flash()
             return True
         except Exception as e:

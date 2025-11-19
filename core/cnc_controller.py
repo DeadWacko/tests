@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import time
 import re
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Callable
+
 
 try:
     import serial
@@ -27,6 +28,10 @@ class CNCController:
         self.baudrate = baudrate
         self.timeout = timeout
         self.ser: Optional["serial.Serial"] = None  # type: ignore
+
+        # коллбеки для индикации TX/RX
+        self._cb_tx: Optional[Callable[[], None]] = None
+        self._cb_rx: Optional[Callable[[], None]] = None
 
     # --------------------------------------------------------
     # CONNECT / CLOSE
@@ -73,6 +78,9 @@ class CNCController:
         self.ser.write(line)
         self.ser.flush()
 
+        # индикация передачи
+        self._notify_tx()
+
     def _read_line(self) -> Optional[str]:
         if not self.ser or not self.ser.is_open:
             return None
@@ -80,6 +88,8 @@ class CNCController:
             raw = self.ser.readline()
             if not raw:
                 return None
+            # индикация приёма
+            self._notify_rx()
             return raw.decode("ascii", errors="ignore").strip()
         except Exception:
             return None
@@ -107,6 +117,7 @@ class CNCController:
         try:
             self.ser.write(b"?")
             self.ser.flush()
+            self._notify_tx()
         except Exception:
             return None
 
@@ -205,6 +216,51 @@ class CNCController:
             # Тут можно будет добавить лог, но логика выше пусть не падает
             return
 
+
+    def move_xy_async(self, x: float, y: float, feed: float = 800.0):
+        """
+        Асинхронное перемещение к (x, y) в мм.
+
+        Просто отправляет G-код и сразу возвращается.
+        Состояние движения контролируем снаружи через query_status().
+        Ничего не ждём, GUI от этого не блокируется.
+        """
+        if not self.ser or not self.ser.is_open:
+            return
+
+        # Без _wait_idle — иначе опять повиснем в GUI-потоке.
+        self._send_raw("G90")
+        self._send_raw(f"G1 X{x:.3f} Y{y:.3f} F{feed:.1f}")
+
+    # --------------------------------------------------------
+    # IO callbacks (для GUI-индикаторов TX/RX)
+    # --------------------------------------------------------
+
+    def set_io_callbacks(
+        self,
+        on_tx: Optional[Callable[[], None]] = None,
+        on_rx: Optional[Callable[[], None]] = None,
+    ):
+        """Задать коллбеки, вызываемые при передаче/приёме данных по порту."""
+        self._cb_tx = on_tx
+        self._cb_rx = on_rx
+
+    def _notify_tx(self):
+        cb = self._cb_tx
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                # индикация не должна ломать работу контроллера
+                pass
+
+    def _notify_rx(self):
+        cb = self._cb_rx
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
 def list_cnc_ports() -> list[str]:
     """

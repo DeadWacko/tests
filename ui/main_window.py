@@ -79,6 +79,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.map_card = CardFrame("EMI MAP 2D")
         self.map_card.setWidget(self.map_widget)
 
+        # по умолчанию профили выключены
+        self.map_widget.set_profiles_enabled(False)
+
+
+
         # ---- Measurement pipeline ----
         self.measurement_settings = MeasurementSettings(
             map_freq_min=30.0,
@@ -283,6 +288,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_roi.toggled.connect(self.on_roi_toggled)
         tb.addWidget(self.chk_roi)
 
+        # Profiles (X/Y slices) toggle
+        self.chk_profiles = QtWidgets.QCheckBox("Profiles")
+        self.chk_profiles.setChecked(False)
+        self.chk_profiles.setStyleSheet("color: #ffebc5;")
+        self.chk_profiles.toggled.connect(self.on_profiles_toggled)
+        tb.addWidget(self.chk_profiles)
+
+
         # Apply ROI → Route
         self.btn_apply_roi = QtWidgets.QToolButton()
         self.btn_apply_roi.setText("Apply ROI")
@@ -291,6 +304,8 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(self.btn_apply_roi)
 
         tb.addSeparator()
+
+
 
         # шаги по X/Y
         lbl_step = QtWidgets.QLabel("Step X/Y (мм): ")
@@ -510,13 +525,27 @@ class MainWindow(QtWidgets.QMainWindow):
 
         layout.addWidget(self.cnc_panel)
 
-        # Move-to-cursor кнопка
         self.btn_move_to_cursor = QtWidgets.QToolButton()
         self.btn_move_to_cursor.setText("Move CNC to cursor")
         self.btn_move_to_cursor.setCheckable(True)
         self.btn_move_to_cursor.setToolTip(
             "Режим: клик по 2D-карте двигает CNC в ближайшую точку сетки"
         )
+        self.btn_move_to_cursor.setStyleSheet(
+            "QToolButton {"
+            "  color: #ffebc5;"
+            "  background-color: #333333;"
+            "  border: 1px solid #555555;"
+            "  border-radius: 3px;"
+            "  padding: 3px 6px;"
+            "}"
+            "QToolButton:checked {"
+            "  background-color: #e68a00;"
+            "  color: #1b1b1b;"
+            "  border: 1px solid #ffcc66;"
+            "}"
+        )
+
         self.btn_move_to_cursor.toggled.connect(self.on_move_to_cursor_toggled)
         layout.addWidget(self.btn_move_to_cursor)
 
@@ -664,6 +693,19 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.log_service.log("DEBUG", "ROI disabled", module="ui")
 
+    def on_profiles_toggled(self, checked: bool):
+        # профили не должны работать в режиме Move-to-cursor
+        effective = checked and (not self._move_to_cursor_mode)
+        self.map_widget.set_profiles_enabled(effective)
+
+        state_str = "enabled" if effective else "disabled"
+        self.log_service.log(
+            "DEBUG",
+            f"Profiles {state_str} (button={checked}, move_to_cursor={self._move_to_cursor_mode})",
+            module="ui",
+        )
+
+
     def on_roi_changed(self, x_min: float, y_min: float, x_max: float, y_max: float):
         self._roi_rect = (x_min, y_min, x_max, y_max)
         self.log_service.log(
@@ -764,6 +806,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def on_move_to_cursor_toggled(self, checked: bool):
         self._move_to_cursor_mode = checked
+
+        # профили не работают, когда включён Move-to-cursor
+        if hasattr(self, "chk_profiles"):
+            effective = self.chk_profiles.isChecked() and (not self._move_to_cursor_mode)
+            self.map_widget.set_profiles_enabled(effective)
+
         if checked:
             self.log_service.log(
                 "INFO",

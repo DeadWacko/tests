@@ -64,6 +64,9 @@ class Map2DWidget(QtWidgets.QWidget):
         super().__init__(parent)
         self.config = config or Map2DConfig()
 
+        # profiles (срезы X/Y по клику) включаются извне
+        self._profiles_enabled: bool = False
+
         # grid & data
         self._x_axis: Optional[np.ndarray] = None
         self._y_axis: Optional[np.ndarray] = None
@@ -327,6 +330,9 @@ class Map2DWidget(QtWidgets.QWidget):
                 rect.right(),
                 rect.bottom(),
             )
+    def set_profiles_enabled(self, enabled: bool):
+        """Включает/выключает показ окон профилей по клику."""
+        self._profiles_enabled = bool(enabled)
 
     def reset_values(self):
         if self._z_values is not None:
@@ -797,7 +803,10 @@ class Map2DWidget(QtWidgets.QWidget):
         if v is None:
             v = float("nan")
         self.pointClicked.emit(x, y, v)
-        self._show_profile_window(x, y)
+
+        # показывать профили только если функция включена
+        if self._profiles_enabled:
+            self._show_profile_window(x, y)
 
     def _interpolate_value(self, x: float, y: float) -> Optional[float]:
         if self._x_axis is None or self._y_axis is None or self._z_values is None:
