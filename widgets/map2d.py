@@ -52,9 +52,8 @@ class Map2DWidget(QtWidgets.QWidget):
     pointHovered = QtCore.pyqtSignal(float, float, float)
     pointClicked = QtCore.pyqtSignal(float, float, float)
     statsUpdated = QtCore.pyqtSignal(float, float, float, int, int)
-    # <--- важный сигнал для MainWindow
-    roiChanged = QtCore.pyqtSignal(float, float, float, float)
     # x_min, y_min, x_max, y_max
+    roiChanged = QtCore.pyqtSignal(float, float, float, float)
 
     def __init__(
         self,
@@ -84,14 +83,9 @@ class Map2DWidget(QtWidgets.QWidget):
         self._lut_item: pg.HistogramLUTItem
         self._iso_items: List[pg.IsocurveItem] = []
 
-
         self._route_item: Optional[pg.PlotDataItem] = None
         self._route_progress_item: Optional[pg.PlotDataItem] = None
         self._route_points: List[Tuple[float, float]] = []
-
-
-
-
 
         # маркер текущей позиции (CNC / головка)
         self._current_pos_item: Optional[pg.ScatterPlotItem] = None
@@ -127,13 +121,11 @@ class Map2DWidget(QtWidgets.QWidget):
         self._init_ui()
         self._connect_signals()
 
-
         # отложенное обновление тяжёлой картинки, чтобы не лагало
         self._update_timer = QtCore.QTimer(self)
         self._update_timer.setSingleShot(True)
         self._update_timer.timeout.connect(self._update_image)
         self._pending_update = False
-
 
     # --------------------------------------------------------
     # UI
@@ -233,7 +225,7 @@ class Map2DWidget(QtWidgets.QWidget):
         self._roi.setZValue(4)
         self._roi.sigRegionChanged.connect(self._on_roi_region_changed)
         self._plot.addItem(self._roi)
-        # если хочешь скрывать по умолчанию — раскомментируй:
+        # если хочешь скрывать по умолчанию — можно спрятать:
         # self._roi.setVisible(False)
 
         # status bar
@@ -278,30 +270,8 @@ class Map2DWidget(QtWidgets.QWidget):
         self._visited = np.zeros_like(self._z_values, dtype=np.uint8)
         self._hover_mask = np.zeros_like(self._z_values, dtype=np.uint8)
 
-        if self._x_axis.size > 1:
-            dx = self._x_axis[1] - self._x_axis[0]
-        else:
-            dx = 1.0
-        if self._y_axis.size > 1:
-            dy = self._y_axis[1] - self._y_axis[0]
-        else:
-            dy = 1.0
-
-        x0 = self._x_axis[0] - dx / 2.0
-        y0 = self._y_axis[0] - dy / 2.0
-
-        tr = QtGui.QTransform()
-        tr.translate(x0, y0)
-        tr.scale(dx, dy)
-        self._image_item.setTransform(tr)
-        self._visited_item.setTransform(tr)
-        self._hover_item.setTransform(tr)
-
-        if self._bg_item is not None:
-            self._bg_item.setTransform(tr)
-
-        self._plot.setXRange(self._x_axis[0], self._x_axis[-1], padding=0.05)
-        self._plot.setYRange(self._y_axis[0], self._y_axis[-1], padding=0.05)
+        # обновляем трансформ и диапазоны
+        self._update_grid_transform_and_ranges()
 
         self._update_image()
         self._update_visited_overlay()
@@ -330,6 +300,7 @@ class Map2DWidget(QtWidgets.QWidget):
                 rect.right(),
                 rect.bottom(),
             )
+
     def set_profiles_enabled(self, enabled: bool):
         """Включает/выключает показ окон профилей по клику."""
         self._profiles_enabled = bool(enabled)
@@ -413,7 +384,6 @@ class Map2DWidget(QtWidgets.QWidget):
 
         self._current_pos_item.setData([x], [y])
 
-
     def clear_current_position(self):
         if self._current_pos_item is not None:
             self._plot.removeItem(self._current_pos_item)
@@ -431,7 +401,12 @@ class Map2DWidget(QtWidgets.QWidget):
         if self._roi is not None:
             self._roi.setPos(rect.topLeft())
             self._roi.setSize(rect.size())
-            self.roiChanged.emit(rect)
+            self.roiChanged.emit(
+                rect.left(),
+                rect.top(),
+                rect.right(),
+                rect.bottom(),
+            )
 
     def get_roi_rect(self) -> Optional[QtCore.QRectF]:
         if self._roi is None:
@@ -511,8 +486,41 @@ class Map2DWidget(QtWidgets.QWidget):
     # INTERNAL UPDATE
     # --------------------------------------------------------
 
+    def _update_grid_transform_and_ranges(self):
+        """
+        Пересчитать трансформы для image/overlay и диапазоны осей
+        по текущим self._x_axis / self._y_axis.
+        """
+        if self._x_axis is None or self._y_axis is None:
+            return
+
+        if self._x_axis.size > 1:
+            dx = float(self._x_axis[1] - self._x_axis[0])
+        else:
+            dx = 1.0
+        if self._y_axis.size > 1:
+            dy = float(self._y_axis[1] - self._y_axis[0])
+        else:
+            dy = 1.0
+
+        x0 = float(self._x_axis[0]) - dx / 2.0
+        y0 = float(self._y_axis[0]) - dy / 2.0
+
+        tr = QtGui.QTransform()
+        tr.translate(x0, y0)
+        tr.scale(dx, dy)
+        self._image_item.setTransform(tr)
+        self._visited_item.setTransform(tr)
+        self._hover_item.setTransform(tr)
+
+        if self._bg_item is not None:
+            self._bg_item.setTransform(tr)
+
+        self._plot.setXRange(self._x_axis[0], self._x_axis[-1], padding=0.05)
+        self._plot.setYRange(self._y_axis[0], self._y_axis[-1], padding=0.05)
+
     def _update_image(self):
-        self._pending_update = False  # <--- ДО ЛЮБОЙ ЛОГИКИ
+        self._pending_update = False
         if self._z_values is None:
             self._image_item.clear()
             return
@@ -711,6 +719,117 @@ class Map2DWidget(QtWidgets.QWidget):
             self._cnc_path_item.setData(spots=spots)
         else:
             self._cnc_path_item.clear()
+
+    # --------------------------------------------------------
+    # RECENTER (используется при смене HOME CNC)
+    # --------------------------------------------------------
+
+    def recenter_to(self, x0: float, y0: float):
+        """
+        Сдвинуть ВСЮ карту так, чтобы точка (x0, y0) стала (0, 0).
+        Используется, когда "дом" CNC меняется и мы хотим, чтобы
+        весь ROI/маршрут/координаты жили в новой системе координат.
+        """
+        if self._x_axis is None or self._y_axis is None:
+            return
+
+        dx = -float(x0)
+        dy = -float(y0)
+
+        # 1) сдвигаем оси
+        self._x_axis = self._x_axis + dx
+        self._y_axis = self._y_axis + dy
+
+        # пересчитываем трансформ и диапазоны
+        self._update_grid_transform_and_ranges()
+
+        # 2) сдвигаем ROI
+        if self._roi is not None:
+            b = self._roi.parentBounds()
+            rect = QtCore.QRectF(b)
+            rect = rect.translated(dx, dy)
+            self._roi.setPos(rect.topLeft())
+            self._roi.setSize(rect.size())
+            self.roiChanged.emit(
+                rect.left(),
+                rect.top(),
+                rect.right(),
+                rect.bottom(),
+            )
+
+        # 3) сдвигаем текущую позицию маркера
+        if self._current_pos_item is not None:
+            xs, ys = self._current_pos_item.getData()
+            if xs is not None and ys is not None and len(xs) > 0:
+                xs = [float(v) + dx for v in xs]
+                ys = [float(v) + dy for v in ys]
+                self._current_pos_item.setData(xs, ys)
+
+        if self._cnc_pos_current is not None:
+            self._cnc_pos_current = (
+                self._cnc_pos_current[0] + dx,
+                self._cnc_pos_current[1] + dy,
+            )
+        if self._cnc_pos_target is not None:
+            self._cnc_pos_target = (
+                self._cnc_pos_target[0] + dx,
+                self._cnc_pos_target[1] + dy,
+            )
+
+        # 4) сдвигаем хвост траектории
+        if self._cnc_path:
+            new_path = deque()
+            for (x, y, t) in self._cnc_path:
+                new_path.append((x + dx, y + dy, t))
+            self._cnc_path = new_path
+            self._update_cnc_path_trail(time.time())
+
+        # 5) сдвигаем маршрут
+        if self._route_points:
+            self._route_points = [
+                (px + dx, py + dy) for (px, py) in self._route_points
+            ]
+            if self._route_item is not None:
+                xs = [p[0] for p in self._route_points]
+                ys = [p[1] for p in self._route_points]
+                self._route_item.setData(xs, ys)
+
+            if self._route_progress_item is not None:
+                xs_prog, ys_prog = self._route_progress_item.getData()
+                if xs_prog is not None and ys_prog is not None and len(xs_prog) > 0:
+                    n = len(xs_prog)
+                    xs_new = [p[0] for p in self._route_points[:n]]
+                    ys_new = [p[1] for p in self._route_points[:n]]
+                    self._route_progress_item.setData(xs_new, ys_new)
+
+        # 6) сдвигаем маркеры максимума
+        if self._max_marker is not None:
+            xs, ys = self._max_marker.getData()
+            if xs is not None and ys is not None and len(xs) > 0:
+                xs = [float(v) + dx for v in xs]
+                ys = [float(v) + dy for v in ys]
+                self._max_marker.setData(xs, ys)
+
+        if self._max_halo is not None:
+            xs, ys = self._max_halo.getData()
+            if xs is not None and ys is not None and len(xs) > 0:
+                xs = [float(v) + dx for v in xs]
+                ys = [float(v) + dy for v in ys]
+                self._max_halo.setData(xs, ys)
+
+        if self._max_text is not None:
+            pos = self._max_text.pos()
+            self._max_text.setPos(pos.x() + dx, pos.y() + dy)
+
+        # 7) сбрасываем крест и статус (чтобы не путать старыми координатами)
+        if self._crosshair_h is not None:
+            self._crosshair_h.setVisible(False)
+        if self._crosshair_v is not None:
+            self._crosshair_v.setVisible(False)
+
+        self._status_label.setText(
+            "x: -, y: -, value: - | Max: - | Avg: - | Std: -"
+        )
 
     # --------------------------------------------------------
     # ROI handling
@@ -973,7 +1092,6 @@ class Map2DWidget(QtWidgets.QWidget):
         xs = [p[0] for p in self._route_points[: idx + 1]]
         ys = [p[1] for p in self._route_points[: idx + 1]]
         self._route_progress_item.setData(xs, ys)
-
 
     def _schedule_image_update(self, delay_ms: int = 40):
         """

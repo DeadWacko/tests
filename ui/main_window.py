@@ -82,8 +82,6 @@ class MainWindow(QtWidgets.QMainWindow):
         # по умолчанию профили выключены
         self.map_widget.set_profiles_enabled(False)
 
-
-
         # ---- Measurement pipeline ----
         self.measurement_settings = MeasurementSettings(
             map_freq_min=30.0,
@@ -295,7 +293,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chk_profiles.toggled.connect(self.on_profiles_toggled)
         tb.addWidget(self.chk_profiles)
 
-
         # Apply ROI → Route
         self.btn_apply_roi = QtWidgets.QToolButton()
         self.btn_apply_roi.setText("Apply ROI")
@@ -304,8 +301,6 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(self.btn_apply_roi)
 
         tb.addSeparator()
-
-
 
         # шаги по X/Y
         lbl_step = QtWidgets.QLabel("Step X/Y (мм): ")
@@ -704,7 +699,6 @@ class MainWindow(QtWidgets.QMainWindow):
             f"Profiles {state_str} (button={checked}, move_to_cursor={self._move_to_cursor_mode})",
             module="ui",
         )
-
 
     def on_roi_changed(self, x_min: float, y_min: float, x_max: float, y_max: float):
         self._roi_rect = (x_min, y_min, x_max, y_max)
