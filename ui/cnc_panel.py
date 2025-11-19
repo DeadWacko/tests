@@ -16,7 +16,7 @@ class CncPanel(QtWidgets.QGroupBox):
 
     Сигналы:
       sig_info(str)           — текстовая инфа (для логгера)
-      sig_status(x,y,z:float) — текущая координата стола (рабочая)
+      sig_status(x,y,z:float) — текущая координата стола (рабочая, с учётом home-offset)
     """
 
     sig_info = QtCore.pyqtSignal(str)
@@ -54,7 +54,7 @@ class CncPanel(QtWidgets.QGroupBox):
         layout.setContentsMargins(6, 8, 6, 6)
         layout.setSpacing(4)
 
-        # --- row: порт + refresh ---
+        # --- row: порт + TX/RX + refresh ---
         row_port = QtWidgets.QHBoxLayout()
         lbl_port = QtWidgets.QLabel("Port:")
         self.cmb_port = QtWidgets.QComboBox()
@@ -67,7 +67,7 @@ class CncPanel(QtWidgets.QGroupBox):
 
         row_port.addWidget(lbl_port)
         row_port.addWidget(self.cmb_port, stretch=1)
-        # индикаторы TX/RX справа от выбора порта
+
         lbl_tx = QtWidgets.QLabel("TX")
         lbl_tx.setStyleSheet("color: #ffebc5; font-size: 9px;")
         lbl_rx = QtWidgets.QLabel("RX")
@@ -79,7 +79,6 @@ class CncPanel(QtWidgets.QGroupBox):
         row_port.addWidget(self.led_rx)
 
         row_port.addWidget(self.btn_refresh)
-
         layout.addLayout(row_port)
 
         # --- row: connect / disconnect + статус + led ---
@@ -99,7 +98,6 @@ class CncPanel(QtWidgets.QGroupBox):
         row_conn.addWidget(self.btn_disconnect)
         row_conn.addWidget(self.lbl_small_status)
         row_conn.addWidget(self.led_status)
-
         layout.addLayout(row_conn)
 
         # --- позиция ---
@@ -165,6 +163,48 @@ class CncPanel(QtWidgets.QGroupBox):
 
         layout.addLayout(jog_grid)
 
+        # --- Home row ---
+        row_home = QtWidgets.QHBoxLayout()
+        self.btn_set_home = QtWidgets.QPushButton("Set Home Here")
+        self.btn_go_home = QtWidgets.QPushButton("Go Home")
+        row_home.addWidget(self.btn_set_home)
+        row_home.addWidget(self.btn_go_home)
+        layout.addLayout(row_home)
+
+        # --- Probe settings (для будущего ScanEngine) ---
+        row_probe1 = QtWidgets.QHBoxLayout()
+        lbl_z_up = QtWidgets.QLabel("Z up:")
+        self.z_up_spin = QtWidgets.QDoubleSpinBox()
+        self.z_up_spin.setRange(-100.0, 100.0)
+        self.z_up_spin.setDecimals(2)
+        self.z_up_spin.setValue(10.0)
+        self.z_up_spin.setSuffix(" mm")
+
+        lbl_z_down = QtWidgets.QLabel("Z down:")
+        self.z_down_spin = QtWidgets.QDoubleSpinBox()
+        self.z_down_spin.setRange(-100.0, 100.0)
+        self.z_down_spin.setDecimals(2)
+        self.z_down_spin.setValue(1.0)
+        self.z_down_spin.setSuffix(" mm")
+
+        row_probe1.addWidget(lbl_z_up)
+        row_probe1.addWidget(self.z_up_spin)
+        row_probe1.addWidget(lbl_z_down)
+        row_probe1.addWidget(self.z_down_spin)
+        layout.addLayout(row_probe1)
+
+        row_probe2 = QtWidgets.QHBoxLayout()
+        lbl_settle = QtWidgets.QLabel("Settle:")
+        self.settle_spin = QtWidgets.QDoubleSpinBox()
+        self.settle_spin.setRange(0.0, 5000.0)
+        self.settle_spin.setDecimals(0)
+        self.settle_spin.setValue(200.0)
+        self.settle_spin.setSuffix(" ms")
+
+        row_probe2.addWidget(lbl_settle)
+        row_probe2.addWidget(self.settle_spin)
+        layout.addLayout(row_probe2)
+
         layout.addStretch()
 
         # connections
@@ -178,6 +218,9 @@ class CncPanel(QtWidgets.QGroupBox):
         self.btn_y_minus.clicked.connect(lambda: self._jog("Y", -self.xy_step_spin.value()))
         self.btn_z_plus.clicked.connect(lambda: self._jog("Z", +self.z_step_spin.value()))
         self.btn_z_minus.clicked.connect(lambda: self._jog("Z", -self.z_step_spin.value()))
+
+        self.btn_set_home.clicked.connect(self._set_home)
+        self.btn_go_home.clicked.connect(self._go_home)
 
         self._set_status_offline()
         self._refresh_ports()
@@ -229,6 +272,14 @@ class CncPanel(QtWidgets.QGroupBox):
         try:
             self._ctrl = self._factory(port)
             self._ctrl.connect()
+            # привязываем индикаторы TX/RX
+            try:
+                self._ctrl.set_io_callbacks(
+                    on_tx=lambda: self.led_tx.flash(),
+                    on_rx=lambda: self.led_rx.flash(),
+                )
+            except Exception:
+                self.sig_info.emit("[CNC] Controller has no set_io_callbacks()")
         except Exception as e:
             self._ctrl = None
             self.sig_info.emit(f"[CNC] Ошибка подключения: {e}")
@@ -246,16 +297,6 @@ class CncPanel(QtWidgets.QGroupBox):
         self._poll_timer.start()
         self.led_status.flash()
 
-        # привязываем индикаторы TX/RX
-        try:
-            self._ctrl.set_io_callbacks(
-                on_tx=lambda: self.led_tx.flash(),
-                on_rx=lambda: self.led_rx.flash(),
-            )
-        except AttributeError:
-            # на случай старой версии контроллера без callback-API
-            self.sig_info.emit("[CNC] В контроллере нет set_io_callbacks (TX/RX LEDs отключены)")
-
     def _disconnect(self):
         if self._ctrl is not None:
             try:
@@ -270,7 +311,6 @@ class CncPanel(QtWidgets.QGroupBox):
         self.sig_info.emit("[CNC] Отключено")
         self._poll_timer.stop()
         self.led_status.flash()
-
         self.led_tx.set_off()
         self.led_rx.set_off()
 
@@ -303,6 +343,35 @@ class CncPanel(QtWidgets.QGroupBox):
             self.sig_info.emit(f"[CNC] Jog error: {e}")
             self.led_status.set_error()
 
+    def _set_home(self):
+        if self._ctrl is None:
+            self.sig_info.emit("[CNC] Not connected")
+            self.led_status.flash()
+            return
+        ok = self._ctrl.set_home_here()
+        if ok:
+            self.sig_info.emit("[CNC] Home set to current position")
+            self.led_status.flash()
+        else:
+            self.sig_info.emit("[CNC] Failed to set home")
+            self.led_status.set_error()
+
+    def _go_home(self):
+        if self._ctrl is None:
+            self.sig_info.emit("[CNC] Not connected")
+            self.led_status.flash()
+            return
+        self.sig_info.emit("[CNC] Going home")
+        try:
+            self._ctrl.go_home(
+                feed_xy=float(self.feed_spin.value()),
+                feed_z=300.0,
+            )
+            self.led_status.flash()
+        except Exception as e:
+            self.sig_info.emit(f"[CNC] Go home error: {e}")
+            self.led_status.set_error()
+
     # --------------------------------------------------------
     # PUBLIC API
     # --------------------------------------------------------
@@ -315,9 +384,10 @@ class CncPanel(QtWidgets.QGroupBox):
 
     def move_to_xy(self, x: float, y: float) -> bool:
         """
-        Абсолютное перемещение в точку (x, y) в миллиметрах.
+        Абсолютное перемещение в точку (x, y) в миллиметрах в ЛОГИЧЕСКИХ координатах.
+
         Использует тот же feed, что и JOG.
-        Возвращает True при успехе, False при ошибке/отсутствии подключения.
+        Неблокирующее: использует move_xy_async().
         """
         if self._ctrl is None:
             self.sig_info.emit("[CNC] Not connected")
@@ -336,3 +406,15 @@ class CncPanel(QtWidgets.QGroupBox):
             self.sig_info.emit(f"[CNC] Move error: {e}")
             self.led_status.set_error()
             return False
+
+    def get_probe_z_up(self) -> float:
+        """Высота Z_up (мм), куда поднимаем зонд между точками сканирования."""
+        return float(self.z_up_spin.value())
+
+    def get_probe_z_down(self) -> float:
+        """Рабочая высота Z_down (мм) над платой в точке измерения."""
+        return float(self.z_down_spin.value())
+
+    def get_probe_settle_ms(self) -> int:
+        """Время ожидания (мс) после опускания зонда перед измерением."""
+        return int(self.settle_spin.value())

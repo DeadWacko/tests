@@ -193,16 +193,18 @@ class CNCController:
             if m2:
                 wco = tuple(float(x) for x in m2.group(1).split(","))
 
-            # wpos без нашего home_offset
-            wpos = tuple(m - o for m, o in zip(mpos, wco)) if (mpos and wco) else mpos
+            # wpos_real — "сырые" рабочие координаты из GRBL
+            wpos_real = tuple(m - o for m, o in zip(mpos, wco)) if (mpos and wco) else mpos
 
-            # применяем ЛОГИЧЕСКИЙ home_offset, чтобы GUI видел "свою" систему координат
-            if wpos:
+            # логические координаты для GUI: real - home_offset
+            if wpos_real:
                 wpos = (
-                    wpos[0] + self._home_offset[0],
-                    wpos[1] + self._home_offset[1],
-                    wpos[2] + self._home_offset[2],
+                    wpos_real[0] - self._home_offset[0],
+                    wpos_real[1] - self._home_offset[1],
+                    wpos_real[2] - self._home_offset[2],
                 )
+            else:
+                wpos = None
 
             return {
                 "state": state,
@@ -210,6 +212,7 @@ class CNCController:
                 "WPos": wpos,
                 "raw": last,
             }
+
         except Exception:
             return None
 
@@ -233,37 +236,42 @@ class CNCController:
 
     def set_home_here(self) -> bool:
         """
-        Запомнить текущую WPos как (0,0,0).
+        Запомнить текущую точку как (0,0,0) в ЛОГИЧЕСКИХ координатах.
 
-        Реализовано через внутренний сдвиг self._home_offset,
-        мы НЕ трогаем реальные WCO/MPos в GRBL.
+        home_offset хранит реальные координаты логического нуля.
         """
         st = self.query_status()
         if not st:
             return False
 
+        # текущие логические координаты
         wpos = st.get("WPos") or (0.0, 0.0, 0.0)
-        # хотим, чтобы при следующем query_status() wpos + offset = (0,0,0)
-        self._home_offset = (-wpos[0], -wpos[1], -wpos[2])
+
+        # реальные координаты = логические + уже существующий offset
+        real = (
+            wpos[0] + self._home_offset[0],
+            wpos[1] + self._home_offset[1],
+            wpos[2] + self._home_offset[2],
+        )
+
+        # теперь эта реальная точка считается (0,0,0)
+        self._home_offset = real
         return True
 
     def go_home(self, feed_xy: float = 800.0, feed_z: float = 300.0):
         """
         Вернуться в логический (0,0) по XY, поднявшись по Z.
 
-        Здесь можно использовать как async, так и sync логику.
-        Сейчас делаем простую последовательность:
-          - поднять Z до 10 мм
-          - дождаться idle
-          - поехать в (0,0)
+        Неблокирующая версия: просто отправляет движения по Z и по XY.
+        GRBL сам отработает их по очереди через свой планировщик.
         """
         if not self.ser or not self.ser.is_open:
             return
 
-        # безопасная высота (в логических координатах)
+        # 1) подняться на безопасную высоту в логических координатах
         self.move_z_async(10.0, feed_z)
-        self._wait_idle(10.0)
 
+        # 2) поехать в (0,0) по XY
         self.move_xy_async(0.0, 0.0, feed_xy)
 
     # --------------------------------------------------------
