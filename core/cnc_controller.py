@@ -6,7 +6,6 @@ import time
 import re
 from typing import Optional, Dict, Any, Callable
 
-
 try:
     import serial
     import serial.tools.list_ports
@@ -16,11 +15,12 @@ except ImportError:
 
 class CNCController:
     """
-    Простой GRBL-контроллер для CNC3018.
+    Простой GRBL-контроллер для CNC3018 с:
 
-    Ожидается прошивка вида GRBL:
-      - статус через '?'
-      - команды G0/G1/G90/G91
+      - асинхронными движениями XY/Z (для GUI)
+      - блокирующими движениями (для фоновых задач, если понадобится)
+      - логическим HOME (Set Home Here / Go Home)
+      - callback-ами для TX/RX-индикаторов
     """
 
     def __init__(self, port: str, baudrate: int = 115200, timeout: float = 1.0):
@@ -29,9 +29,45 @@ class CNCController:
         self.timeout = timeout
         self.ser: Optional["serial.Serial"] = None  # type: ignore
 
-        # коллбеки для индикации TX/RX
+        # callbacks for RS-232 LEDs
         self._cb_tx: Optional[Callable[[], None]] = None
         self._cb_rx: Optional[Callable[[], None]] = None
+
+        # логический HOME (смещение рабочей системы координат, в мм)
+        # Логика:
+        #   - после set_home_here() текущая WPos становится (0,0,0)
+        #   - все move_xy(_async) / move_z(_async) принимают координаты в этой логической системе
+        self._home_offset = (0.0, 0.0, 0.0)
+
+    # --------------------------------------------------------
+    # CALLBACKS (TX/RX)
+    # --------------------------------------------------------
+
+    def set_io_callbacks(
+        self,
+        on_tx: Optional[Callable[[], None]] = None,
+        on_rx: Optional[Callable[[], None]] = None,
+    ):
+        """Задать коллбеки, которые будут вызываться при TX/RX по UART."""
+        self._cb_tx = on_tx
+        self._cb_rx = on_rx
+
+    def _notify_tx(self):
+        cb = self._cb_tx
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                # индикация не должна ломать контроллер
+                pass
+
+    def _notify_rx(self):
+        cb = self._cb_rx
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     # --------------------------------------------------------
     # CONNECT / CLOSE
@@ -55,6 +91,7 @@ class CNCController:
         except Exception:
             pass
 
+        # GRBL при открытии порта делает reset — даём ему очнуться
         time.sleep(2.0)
         self.ser.reset_input_buffer()
         self.ser.reset_output_buffer()
@@ -68,47 +105,54 @@ class CNCController:
             self.ser = None
 
     # --------------------------------------------------------
-    # LOW-LEVEL SEND / STATUS
+    # LOW-LEVEL I/O
     # --------------------------------------------------------
 
     def _send_raw(self, cmd: str):
+        """
+        Отправить строку G-кода / команды в GRBL без ожидания ответа.
+        Добавляет '\n' автоматически.
+        """
         if not self.ser or not self.ser.is_open:
             return
         line = (cmd.strip() + "\n").encode("ascii", errors="ignore")
         self.ser.write(line)
         self.ser.flush()
-
-        # индикация передачи
         self._notify_tx()
 
     def _read_line(self) -> Optional[str]:
+        """Прочитать одну строку из UART (с декодированием ASCII)."""
         if not self.ser or not self.ser.is_open:
             return None
         try:
             raw = self.ser.readline()
             if not raw:
                 return None
-            # индикация приёма
             self._notify_rx()
             return raw.decode("ascii", errors="ignore").strip()
         except Exception:
             return None
 
+    # --------------------------------------------------------
+    # STATUS
+    # --------------------------------------------------------
+
     def query_status(self) -> Optional[Dict[str, Any]]:
         """
-        Запрос статуса через '?'.
+        Запрос статуса GRBL через '?'.
 
-        Возвращает:
+        Возвращает словарь:
           {
             "state": "idle"/"run"/...,
-            "MPos": (x,y,z) или None,
-            "WPos": (x,y,z) или None,
-            "raw": "<последняя строка>"
+            "MPos": (x,y,z) или None  — машинные координаты (как есть),
+            "WPos": (x,y,z) или None  — рабочие координаты С УЧЁТОМ home_offset,
+            "raw":  "<...>"           — сырая строка статуса
           }
         """
         if not self.ser or not self.ser.is_open:
             return None
 
+        # очищаем мусор перед запросом
         try:
             self.ser.reset_input_buffer()
         except Exception:
@@ -149,7 +193,16 @@ class CNCController:
             if m2:
                 wco = tuple(float(x) for x in m2.group(1).split(","))
 
+            # wpos без нашего home_offset
             wpos = tuple(m - o for m, o in zip(mpos, wco)) if (mpos and wco) else mpos
+
+            # применяем ЛОГИЧЕСКИЙ home_offset, чтобы GUI видел "свою" систему координат
+            if wpos:
+                wpos = (
+                    wpos[0] + self._home_offset[0],
+                    wpos[1] + self._home_offset[1],
+                    wpos[2] + self._home_offset[2],
+                )
 
             return {
                 "state": state,
@@ -161,6 +214,11 @@ class CNCController:
             return None
 
     def _wait_idle(self, timeout: float = 60.0) -> bool:
+        """
+        Дождаться состояния idle, используя query_status().
+
+        ВАЖНО: вызывать ТОЛЬКО не из GUI-потока, т.к. метод блокирующий.
+        """
         t0 = time.time()
         while time.time() - t0 < timeout:
             st = self.query_status()
@@ -170,36 +228,122 @@ class CNCController:
         return False
 
     # --------------------------------------------------------
-    # MOVES
+    # HOME / OFFSETS
+    # --------------------------------------------------------
+
+    def set_home_here(self) -> bool:
+        """
+        Запомнить текущую WPos как (0,0,0).
+
+        Реализовано через внутренний сдвиг self._home_offset,
+        мы НЕ трогаем реальные WCO/MPos в GRBL.
+        """
+        st = self.query_status()
+        if not st:
+            return False
+
+        wpos = st.get("WPos") or (0.0, 0.0, 0.0)
+        # хотим, чтобы при следующем query_status() wpos + offset = (0,0,0)
+        self._home_offset = (-wpos[0], -wpos[1], -wpos[2])
+        return True
+
+    def go_home(self, feed_xy: float = 800.0, feed_z: float = 300.0):
+        """
+        Вернуться в логический (0,0) по XY, поднявшись по Z.
+
+        Здесь можно использовать как async, так и sync логику.
+        Сейчас делаем простую последовательность:
+          - поднять Z до 10 мм
+          - дождаться idle
+          - поехать в (0,0)
+        """
+        if not self.ser or not self.ser.is_open:
+            return
+
+        # безопасная высота (в логических координатах)
+        self.move_z_async(10.0, feed_z)
+        self._wait_idle(10.0)
+
+        self.move_xy_async(0.0, 0.0, feed_xy)
+
+    # --------------------------------------------------------
+    # MOVES (SYNC & ASYNC)
     # --------------------------------------------------------
 
     def move_xy(self, x: float, y: float, feed: float = 800.0):
+        """
+        Блокирующее движение в точку (x, y) в ЛОГИЧЕСКИХ координатах.
+
+        Не вызывать из GUI-потока — только из фоновых задач/воркеров.
+        """
         if not self.ser or not self.ser.is_open:
             return
+
+        # применяем home_offset → получаем координату в реальной рабочей системе
+        x2 = x + self._home_offset[0]
+        y2 = y + self._home_offset[1]
+
         self._wait_idle(5.0)
         self._send_raw("G90")
-        self._send_raw(f"G1 X{x:.3f} Y{y:.3f} F{feed:.1f}")
+        self._send_raw(f"G1 X{x2:.3f} Y{y2:.3f} F{feed:.1f}")
         self._wait_idle(60.0)
 
-    def move_z(self, z: float, feed: float = 300.0, timeout: float = 60.0):
+    def move_xy_async(self, x: float, y: float, feed: float = 800.0):
+        """
+        Неблокирующее движение в точку (x, y) в ЛОГИЧЕСКИХ координатах.
+
+        Просто отправляет G-коды, а завершение движения отслеживается
+        снаружи по query_status().
+        """
         if not self.ser or not self.ser.is_open:
             return
+
+        x2 = x + self._home_offset[0]
+        y2 = y + self._home_offset[1]
+
+        self._send_raw("G90")
+        self._send_raw(f"G1 X{x2:.3f} Y{y2:.3f} F{feed:.1f}")
+
+    def move_z(self, z: float, feed: float = 300.0):
+        """
+        Блокирующее перемещение по Z в ЛОГИЧЕСКИХ координатах.
+        """
+        if not self.ser or not self.ser.is_open:
+            return
+
+        z2 = z + self._home_offset[2]
+
         self._wait_idle(5.0)
         self._send_raw("G90")
-        self._send_raw(f"G1 Z{z:.3f} F{feed:.1f}")
-        self._wait_idle(timeout)
+        self._send_raw(f"G1 Z{z2:.3f} F{feed:.1f}")
+        self._wait_idle(60.0)
+
+    def move_z_async(self, z: float, feed: float = 300.0):
+        """
+        Неблокирующее перемещение по Z в ЛОГИЧЕСКИХ координатах.
+        """
+        if not self.ser or not self.ser.is_open:
+            return
+
+        z2 = z + self._home_offset[2]
+
+        self._send_raw("G90")
+        self._send_raw(f"G1 Z{z2:.3f} F{feed:.1f}")
+
+    # --------------------------------------------------------
+    # JOG
+    # --------------------------------------------------------
 
     def jog_relative(self, axis: str, dist: float, feed: float):
         """
-        Простой неблокирующий джог.
+        Неблокирующий джог в относительных координатах.
 
-        Никаких ожиданий idle, просто отправляем:
+        Использует:
           G91
           G1 {axis}{dist} F{feed}
           G90
 
-        GUI от этого не блокируется, статус и координаты подтягиваются
-        обычным poll_status() по таймеру.
+        Никаких ожиданий idle, просто отправка G-кодов.
         """
         if not self.ser or not self.ser.is_open:
             return
@@ -213,54 +357,9 @@ class CNCController:
             self._send_raw(f"G1 {axis}{dist:.3f} F{feed:.1f}")
             self._send_raw("G90")
         except Exception:
-            # Тут можно будет добавить лог, но логика выше пусть не падает
+            # индикация ошибок и логика выше пусть не падают
             return
 
-
-    def move_xy_async(self, x: float, y: float, feed: float = 800.0):
-        """
-        Асинхронное перемещение к (x, y) в мм.
-
-        Просто отправляет G-код и сразу возвращается.
-        Состояние движения контролируем снаружи через query_status().
-        Ничего не ждём, GUI от этого не блокируется.
-        """
-        if not self.ser or not self.ser.is_open:
-            return
-
-        # Без _wait_idle — иначе опять повиснем в GUI-потоке.
-        self._send_raw("G90")
-        self._send_raw(f"G1 X{x:.3f} Y{y:.3f} F{feed:.1f}")
-
-    # --------------------------------------------------------
-    # IO callbacks (для GUI-индикаторов TX/RX)
-    # --------------------------------------------------------
-
-    def set_io_callbacks(
-        self,
-        on_tx: Optional[Callable[[], None]] = None,
-        on_rx: Optional[Callable[[], None]] = None,
-    ):
-        """Задать коллбеки, вызываемые при передаче/приёме данных по порту."""
-        self._cb_tx = on_tx
-        self._cb_rx = on_rx
-
-    def _notify_tx(self):
-        cb = self._cb_tx
-        if cb is not None:
-            try:
-                cb()
-            except Exception:
-                # индикация не должна ломать работу контроллера
-                pass
-
-    def _notify_rx(self):
-        cb = self._cb_rx
-        if cb is not None:
-            try:
-                cb()
-            except Exception:
-                pass
 
 def list_cnc_ports() -> list[str]:
     """
